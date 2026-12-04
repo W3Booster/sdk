@@ -2754,6 +2754,50 @@ test('overlay composition establishes a new session when auto falls back to clou
   }
 });
 
+test('browser-source compositor sessions are reused until rejected or near expiry', async () => {
+  const original = { fetch: globalThis.fetch, now: Date.now };
+  const requests = [];
+  let issued = 0;
+  let now = Date.parse('2030-01-01T00:00:00Z');
+  Date.now = () => now;
+  globalThis.fetch = async (url, options) => {
+    requests.push({ url: String(url), authorization: options.headers.Authorization });
+    if (String(url).includes('localhost')) throw new Error('local unavailable');
+    if (String(url).endsWith('/compositor-sessions')) {
+      issued += 1;
+      await Promise.resolve();
+      return { ok: true, status: 200, async json() { return { sessionToken: `reuse-session-${issued}`, expiresAt: new Date(now + 24 * 3600000).toISOString() }; } };
+    }
+    if (options.headers.Authorization === 'Bearer reuse-session-1' && requests.filter(r => r.url.endsWith('/composite-launches')).length === 4) {
+      return { ok: false, status: 401, async json() { return {}; } };
+    }
+    return { ok: true, status: 200, async json() { return { apps: [] }; } };
+  };
+  const options = { browserSource: { channel: 'reuse-user', secret: 'reuse-secret' } };
+  const sessions = () => requests.filter(request => request.url.endsWith('/compositor-sessions')).length;
+  try {
+    // Concurrent first refreshes share one bootstrap.
+    await Promise.all([getOverlayComposition(options), getOverlayComposition(options)]);
+    assert.equal(sessions(), 1);
+    // Later refreshes reuse the credential instead of creating server sessions.
+    await getOverlayComposition(options);
+    assert.equal(sessions(), 1);
+    // A rejected credential is replaced once, then the replacement is reused.
+    await getOverlayComposition(options);
+    assert.equal(sessions(), 2);
+    await getOverlayComposition(options);
+    assert.equal(sessions(), 2);
+    assert.equal(requests.at(-1).authorization, 'Bearer reuse-session-2');
+    // A credential close to its server expiry is renewed before use.
+    now += 24 * 3600000 - 30000;
+    await getOverlayComposition(options);
+    assert.equal(sessions(), 3);
+  } finally {
+    Date.now = original.now;
+    if (original.fetch === undefined) delete globalThis.fetch; else globalThis.fetch = original.fetch;
+  }
+});
+
 test('overlay composition auto fallback distinguishes timeouts from cancellation', async () => {
   const original = { fetch: globalThis.fetch, setTimeout: globalThis.setTimeout };
   const requests = [];
@@ -2778,7 +2822,7 @@ test('overlay composition auto fallback distinguishes timeouts from cancellation
   try {
     const apps = await getOverlayComposition({
       backend: 'auto',
-      browserSource: { channel: 'user', secret: 'secret' }
+      browserSource: { channel: 'fallback-user', secret: 'fallback-secret' }
     });
     assert.equal(apps[0].clientId, 'child');
     assert.deepEqual(requests, [

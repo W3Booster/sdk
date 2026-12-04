@@ -23,16 +23,19 @@ export async function getOverlayComposition(options = {}) {
   for (let index = 0; index < bases.length; index++) {
     const base = bases[index];
     try {
+      const connection = browserSource ? { ...browserSource, surface } : null;
       const refreshCredential = async () => {
         if (options.tokenProvider) return await options.tokenProvider();
-        if (browserSource) return await bootstrapBrowserSourceSession(base, { ...browserSource, surface }, CONNECTION_TIMEOUT, options.signal);
+        if (connection) return await bootstrapBrowserSourceSession(base, connection, CONNECTION_TIMEOUT, options.signal);
         return null;
       };
       let candidateCredential = options.tokenProvider ? null : credential;
+      if (!candidateCredential && connection) candidateCredential = readCachedBrowserSourceCredential(base, connection);
       if (!candidateCredential) candidateCredential = await refreshCredential();
       if (!candidateCredential && (browserSource || options.tokenProvider)) throw new PermissionRequiredError('Overlay session is missing.');
       let result = await requestCompositeLaunches(base, surface, candidateCredential, options.signal);
       if ((result.response.status === 401 || result.response.status === 403) && (browserSource || options.tokenProvider)) {
+        if (connection) forgetBrowserSourceCredential(base, connection, candidateCredential);
         candidateCredential = await refreshCredential();
         if (!candidateCredential) throw new PermissionRequiredError('Overlay session is missing.');
         result = await requestCompositeLaunches(base, surface, candidateCredential, options.signal);
@@ -71,17 +74,20 @@ export async function watchOverlayComposition(options = {}, listener) {
     const errors = [];
     for (let index = 0; index < bases.length; index++) {
       const base = bases[index];
+      const connection = browserSource ? { ...browserSource, surface } : null;
       const refreshCredential = async () => {
         if (options.tokenProvider) return await options.tokenProvider();
-        if (browserSource) return await bootstrapBrowserSourceSession(base, { ...browserSource, surface }, CONNECTION_TIMEOUT, signal);
+        if (connection) return await bootstrapBrowserSourceSession(base, connection, CONNECTION_TIMEOUT, signal);
         return null;
       };
       try {
         let candidateCredential = options.tokenProvider ? null : credential;
+        if (!candidateCredential && connection) candidateCredential = readCachedBrowserSourceCredential(base, connection);
         if (!candidateCredential) candidateCredential = await refreshCredential();
         if (!candidateCredential) throw new PermissionRequiredError('Overlay session is missing.');
         let result = await requestCompositionWatch(base, surface, candidateCredential, signal);
         if ((result.response.status === 401 || result.response.status === 403) && (browserSource || options.tokenProvider)) {
+          if (connection) forgetBrowserSourceCredential(base, connection, candidateCredential);
           candidateCredential = await refreshCredential();
           if (!candidateCredential) throw new PermissionRequiredError('Overlay session is missing.');
           result = await requestCompositionWatch(base, surface, candidateCredential, signal);
@@ -199,7 +205,56 @@ function validateCompositionApps(body) {
   });
 }
 
-async function bootstrapBrowserSourceSession(baseUrl, connection, timeout = CONNECTION_TIMEOUT, signal) {
+// Browser sources (OBS) refresh their composition on every socket reconnect and
+// change event. Each bootstrap creates a server-side compositor session, so one
+// credential is shared per backend/source until shortly before it expires.
+// Concurrent callers share one in-flight bootstrap. The cache is in memory only:
+// the browser-source secret never reaches persistent storage.
+const BROWSER_SOURCE_CREDENTIAL_MARGIN = 60000;
+const BROWSER_SOURCE_CREDENTIAL_FALLBACK_LIFETIME = 10 * 60000;
+const browserSourceCredentials = new Map();
+
+function browserSourceCredentialKey(baseUrl, connection) {
+  return JSON.stringify([baseUrl, connection.channel, connection.secret, connection.surface || 'streamOverlay']);
+}
+
+function readCachedBrowserSourceCredential(baseUrl, connection) {
+  const key = browserSourceCredentialKey(baseUrl, connection);
+  const entry = browserSourceCredentials.get(key);
+  if (!entry?.token) return null;
+  if (entry.expiresAt - BROWSER_SOURCE_CREDENTIAL_MARGIN <= Date.now()) {
+    browserSourceCredentials.delete(key);
+    return null;
+  }
+  return entry.token;
+}
+
+function forgetBrowserSourceCredential(baseUrl, connection, token) {
+  const key = browserSourceCredentialKey(baseUrl, connection);
+  const entry = browserSourceCredentials.get(key);
+  if (entry?.token && (token === undefined || entry.token === token)) browserSourceCredentials.delete(key);
+}
+
+function bootstrapBrowserSourceSession(baseUrl, connection, timeout = CONNECTION_TIMEOUT, signal) {
+  const key = browserSourceCredentialKey(baseUrl, connection);
+  const pending = browserSourceCredentials.get(key)?.pending;
+  if (pending) return pending;
+  const request = requestBrowserSourceSession(baseUrl, connection, timeout, signal).then(result => {
+    const expiresAt = Date.parse(result.expiresAt);
+    browserSourceCredentials.set(key, {
+      token: result.sessionToken,
+      expiresAt: Number.isFinite(expiresAt) ? expiresAt : Date.now() + BROWSER_SOURCE_CREDENTIAL_FALLBACK_LIFETIME
+    });
+    return result.sessionToken;
+  }, error => {
+    if (browserSourceCredentials.get(key)?.pending === request) browserSourceCredentials.delete(key);
+    throw error;
+  });
+  browserSourceCredentials.set(key, { pending: request });
+  return request;
+}
+
+async function requestBrowserSourceSession(baseUrl, connection, timeout, signal) {
   const { response, body: result } = await fetchJsonWithTimeout(`${baseUrl}/stream/v1/compositor-sessions`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -217,7 +272,7 @@ async function bootstrapBrowserSourceSession(baseUrl, connection, timeout = CONN
   }
   if (!result?.sessionToken) throw new Error('Overlay session broker returned no credential.');
   storeCompositorCredential(connection.surface || 'streamOverlay', result.sessionToken);
-  return result.sessionToken;
+  return result;
 }
 
 function readCompositorCredential(surface) {

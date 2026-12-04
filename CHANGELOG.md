@@ -1,5 +1,9 @@
 # Changelog
 
+## 4.10.1 — 2026-12-04
+
+- Reuse a browser-source compositor session across overlay refreshes and socket reconnects until it is rejected or within one minute of expiry. Concurrent refreshes share one bootstrap. Previously every refresh created a new server-side session, which under load fed a retry storm.
+
 ## 4.10.0 — 2026-10-21
 
 - Add optional `gameContext.advancedObserverMode` to report the active native Advanced Observer layout. The field is absent when unavailable and preserves boolean/null transitions through local and streamed state.
